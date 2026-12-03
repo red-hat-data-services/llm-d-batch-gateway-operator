@@ -1,7 +1,12 @@
 package controller
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
 	"maps"
+	"math"
+	"net/url"
 	"slices"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -10,9 +15,24 @@ import (
 )
 
 const (
+	// The async processor's service account mount: its token, and OpenShift's
+	// service CA, which signs the in-cluster monitoring endpoints.
+	defaultPrometheusBearerTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	defaultPrometheusCACertFile      = "/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt"
+
 	asyncQueuePrefix    = "llm-d-async:"
 	asyncTransportRedis = "redis-sortedset"
 	asyncTransportSQL   = "sql"
+
+	// asyncTransformS3Multipart is the llm-d-async request transform that
+	// turns JSON batch lines for the media endpoints into multipart bodies,
+	// reading s3:// references from object storage.
+	asyncTransformS3Multipart = "s3_multipart"
+	s3SecretAccessKeyKey      = "s3-secret-access-key"
+	// The AWS SDK default credential chain reads these, so the transform
+	// picks up the static keys without any configuration of its own.
+	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
+	awsSecretAccessKeyEnv = "AWS_SECRET_ACCESS_KEY"
 )
 
 func asyncRequestQueueName(pool string) string {
@@ -74,6 +94,9 @@ func specToAsyncHelmValues(gw *batchv1alpha1.LLMBatchGateway, secretName string,
 
 	setIfNotEmpty(ap, "prometheusURL", ac.PrometheusURL)
 	setIfNotEmpty(ap, "prometheusCacheTTL", ac.PrometheusCacheTTL)
+	if ac.PrometheusAuth != nil {
+		ap["prometheusAuth"] = prometheusAuthValues(ac.PrometheusAuth)
+	}
 
 	gatewayURL := ""
 	if ac.InferenceGateway != nil {
@@ -156,20 +179,41 @@ func specToAsyncHelmValues(gw *batchv1alpha1.LLMBatchGateway, secretName string,
 		ap["tls"] = tls
 	}
 
+	// Request transforms, for example:
+	//
+	//	transformConfig:
+	//	  requestTransforms:
+	//	  - name: media
+	//	    type: s3_multipart
+	//	    parameters:
+	//	      maxFileBytes: "26214400"
+	//
+	// s3_multipart parameters left unset are filled from spec.fileStorage.s3
+	// (defaultS3MultipartParams), and the transform gets the file store's
+	// static credentials (s3MultipartEnv).
 	if ac.TransformConfig != nil && len(ac.TransformConfig.RequestTransforms) > 0 {
 		var transforms []any
+		s3Media := false
 		for _, rt := range ac.TransformConfig.RequestTransforms {
 			tm := map[string]any{
 				"name": rt.Name,
 				"type": rt.Type,
 			}
-			if len(rt.Parameters) > 0 {
-				tm["parameters"] = toJSONAwareMap(rt.Parameters)
+			params := toJSONAwareMap(rt.Parameters)
+			if rt.Type == asyncTransformS3Multipart {
+				s3Media = true
+				defaultS3MultipartParams(params, gw.Spec.FileStorage)
+			}
+			if len(params) > 0 {
+				tm["parameters"] = params
 			}
 			transforms = append(transforms, tm)
 		}
 		ap["transformConfig"] = map[string]any{
 			"requestTransforms": transforms,
+		}
+		if env := s3MultipartEnv(s3Media, gw.Spec.FileStorage, secretName); len(env) > 0 {
+			ap["env"] = env
 		}
 	}
 
@@ -345,4 +389,171 @@ func defaultAsyncQueues(gw *batchv1alpha1.LLMBatchGateway) []batchv1alpha1.Async
 		queues = append(queues, batchv1alpha1.AsyncQueueConfig{Name: name})
 	}
 	return queues
+}
+
+// prometheusAuthValues renders prometheusAuth, filling unset paths with the
+// service account mount. Only called when prometheusAuth is set: it is off by
+// default, and an omitted block sends no token.
+func prometheusAuthValues(auth *batchv1alpha1.AsyncPrometheusAuthSpec) map[string]any {
+	values := map[string]any{
+		"bearerTokenFile": defaultPrometheusBearerTokenFile,
+		"caCertFile":      defaultPrometheusCACertFile,
+	}
+	setIfNotEmpty(values, "bearerTokenFile", auth.BearerTokenFile)
+	setIfNotEmpty(values, "caCertFile", auth.CACertFile)
+	return values
+}
+
+// defaultS3MultipartParams fills the s3_multipart connection parameters the
+// user left unset from the gateway's S3 file store, so the transform reads the
+// same store the Files API writes to. allowedBuckets defaults to the files
+// bucket only: the processor confines references into that bucket to the batch
+// tenant's folder, while any other bucket listed there is readable by every
+// tenant.
+//
+// For example, with
+//
+//	fileStorage:
+//	  s3:
+//	    bucket: batch-files
+//	    endpoint: http://seaweedfs.batch.svc:8333
+//	    region: us-east-1
+//	    usePathStyle: true
+//
+// and no parameters on the transform, the rendered parameters are
+//
+//	endpoint: http://seaweedfs.batch.svc:8333
+//	region: us-east-1
+//	usePathStyle: true
+//	allowedBuckets: [batch-files]
+//
+// endpoint and region are added only when set on the file store, and
+// usePathStyle only when true. Region also defaults when explicitly empty;
+// other parameters the user set are never changed.
+func defaultS3MultipartParams(params map[string]any, fs *batchv1alpha1.FileStorageSpec) {
+	if fs == nil || fs.S3 == nil {
+		return
+	}
+	s3 := fs.S3
+	if _, ok := params["endpoint"]; !ok && s3.Endpoint != "" {
+		params["endpoint"] = s3.Endpoint
+	}
+	if region, ok := params["region"]; (!ok || region == "") && s3.Region != "" {
+		params["region"] = s3.Region
+	}
+	if _, ok := params["usePathStyle"]; !ok && s3.UsePathStyle {
+		params["usePathStyle"] = true
+	}
+	if _, ok := params["allowedBuckets"]; !ok {
+		params["allowedBuckets"] = []any{s3.Bucket}
+	}
+}
+
+// s3MultipartEnv gives the async processor the files store's static S3
+// credentials when an s3_multipart transform is configured. The transform uses
+// the AWS SDK default chain; without spec.fileStorage.s3.accessKeyId the
+// gateway itself uses that chain too (e.g. workload identity), so nothing is
+// injected.
+func s3MultipartEnv(s3Media bool, fs *batchv1alpha1.FileStorageSpec, secretName string) []any {
+	if !s3Media || fs == nil || fs.S3 == nil || fs.S3.AccessKeyID == "" {
+		return nil
+	}
+	return []any{
+		map[string]any{"name": awsAccessKeyIDEnv, "value": fs.S3.AccessKeyID},
+		map[string]any{
+			"name": awsSecretAccessKeyEnv,
+			"valueFrom": map[string]any{
+				"secretKeyRef": map[string]any{
+					"name": secretName,
+					"key":  s3SecretAccessKeyKey,
+				},
+			},
+		},
+	}
+}
+
+// s3MultipartParams mirrors the parameters of llm-d-async's s3_multipart
+// transform (pkg/asyncworker/transform/s3multipart, params). The transform
+// decodes them strictly when the async processor starts, and any error stops
+// the processor, taking all async dispatch down, not only media requests.
+type s3MultipartParams struct {
+	// Endpoint is the S3 API URL of a non-AWS store, such as SeaweedFS or
+	// MinIO. Empty means AWS S3.
+	Endpoint string `json:"endpoint"`
+	// Region is the signing region. It must be non-empty after applying the
+	// file store defaults; pod-local AWS configuration is not validated here.
+	Region string `json:"region"`
+	// UsePathStyle addresses objects as <endpoint>/<bucket>/<key> instead of
+	// <bucket>.<endpoint>/<key>. Most S3-compatible stores require it.
+	UsePathStyle bool `json:"usePathStyle"`
+	// AllowedBuckets lists the only buckets s3:// references may name. It
+	// must not be empty.
+	AllowedBuckets []string `json:"allowedBuckets"`
+	// MaxFileBytes caps the size of one media file read into a request body.
+	// Zero means the transform's default, 25 MiB (vLLM's upload limit).
+	MaxFileBytes int64 `json:"maxFileBytes"`
+}
+
+// validateS3MultipartTransforms rejects s3_multipart transforms the async
+// processor would fail to start with, checking the parameters as rendered
+// (user values plus the file store defaults) against the transform's own rules.
+// It also requires spec.fileStorage.s3: the batch-gateway processor confines
+// media references to the batch tenant's folder only in the S3 files bucket,
+// so with any other file store every tenant could read every allowed bucket.
+//
+// For each s3_multipart transform it rejects:
+//   - a gateway without spec.fileStorage.s3;
+//   - a parameter the transform does not know, or a value of the wrong type
+//     (non-string values are written as JSON in a string);
+//   - an empty region after applying the file store defaults;
+//   - an empty allowedBuckets, or an empty bucket name in it;
+//   - a maxFileBytes below 0 or above math.MaxInt64-2;
+//   - an endpoint that is not an http:// or https:// URL with a host.
+func validateS3MultipartTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
+	ac := gw.Spec.Processor.AsyncConfig
+	if ac == nil || ac.TransformConfig == nil {
+		return nil
+	}
+	for i, rt := range ac.TransformConfig.RequestTransforms {
+		if rt.Type != asyncTransformS3Multipart {
+			continue
+		}
+		field := fmt.Sprintf("processor.asyncConfig.transformConfig.requestTransforms[%d] (%s)", i, rt.Name)
+		if gw.Spec.FileStorage == nil || gw.Spec.FileStorage.S3 == nil {
+			return fmt.Errorf("%s: type %q requires spec.fileStorage.s3, the only file store where media references are confined to the batch tenant's folder", field, asyncTransformS3Multipart)
+		}
+		params := toJSONAwareMap(rt.Parameters)
+		defaultS3MultipartParams(params, gw.Spec.FileStorage)
+		raw, err := json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		var p s3MultipartParams
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&p); err != nil {
+			return fmt.Errorf("%s: invalid parameters (non-string values are JSON in a string, e.g. allowedBuckets: '[\"my-bucket\"]'): %w", field, err)
+		}
+		if p.Region == "" {
+			return fmt.Errorf("%s: region must be non-empty; set it in the transform parameters or spec.fileStorage.s3.region", field)
+		}
+		if len(p.AllowedBuckets) == 0 {
+			return fmt.Errorf("%s: at least one entry in allowedBuckets is required", field)
+		}
+		for _, b := range p.AllowedBuckets {
+			if b == "" {
+				return fmt.Errorf("%s: allowedBuckets entries must be non-empty", field)
+			}
+		}
+		if p.MaxFileBytes < 0 || p.MaxFileBytes > math.MaxInt64-2 {
+			return fmt.Errorf("%s: maxFileBytes must be between 0 and %d", field, int64(math.MaxInt64-2))
+		}
+		if p.Endpoint != "" {
+			u, err := url.Parse(p.Endpoint)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("%s: endpoint must be an http(s) URL, got %q", field, p.Endpoint)
+			}
+		}
+	}
+	return nil
 }

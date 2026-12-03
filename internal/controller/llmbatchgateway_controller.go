@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -827,6 +828,12 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 	if gw.Spec.Processor.AsyncConfig.Redis == nil && gw.Spec.Processor.AsyncConfig.SQL == nil {
 		return errors.New("processor.asyncConfig.redis or processor.asyncConfig.sql is required")
 	}
+	// Mirrors the CRD rule: with prometheusAuth set, the async processor sends a
+	// bearer token with every Prometheus query, in cleartext over http://.
+	if gw.Spec.Processor.AsyncConfig.PrometheusAuth != nil &&
+		!strings.HasPrefix(strings.ToLower(gw.Spec.Processor.AsyncConfig.PrometheusURL), "https://") {
+		return errors.New("processor.asyncConfig.prometheusURL must use https:// when prometheusAuth is set")
+	}
 	if gw.Spec.Processor.AsyncConfig.ResultPollTimeout == "" {
 		return errors.New("processor.asyncConfig.resultPollTimeout is required")
 	}
@@ -840,6 +847,9 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 		if (gateway.RequestQueueName == "") != (gateway.ResultQueueName == "") {
 			return fmt.Errorf("processor.modelGateways[%s].requestQueueName and resultQueueName must both be set or both be empty", model)
 		}
+	}
+	if err := validateS3MultipartTransforms(gw); err != nil {
+		return err
 	}
 	switch {
 	case gw.Spec.Processor.AsyncConfig.Redis != nil:
