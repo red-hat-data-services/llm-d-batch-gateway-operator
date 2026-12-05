@@ -396,6 +396,7 @@ type LoggingConfig struct {
 // Batch requests are always dispatched asynchronously through the async
 // processor; there is no synchronous dispatch mode.
 // +kubebuilder:validation:XValidation:rule="has(self.asyncConfig) && (has(self.asyncConfig.redis) || has(self.asyncConfig.sql))",message="asyncConfig.redis or asyncConfig.sql is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.config) || !has(self.config.tenantMetadataKey) || self.config.tenantMetadataKey.lowerAscii() != 'provider' || !has(self.modelGateways) || !self.modelGateways.exists(model, has(self.modelGateways[model].provider) && size(self.modelGateways[model].provider) > 0)",message="tenantMetadataKey must not be provider when a modelGateway sets provider",fieldPath=".config.tenantMetadataKey"
 type ProcessorSpec struct {
 	// Replicas is the desired number of processor pods.
 	// Setting this to 0 suspends the processor; the Ready condition will be False.
@@ -469,6 +470,17 @@ type ModelGatewaySpec struct {
 	// Set together with requestQueueName.
 	// +kubebuilder:validation:MaxLength=253
 	ResultQueueName string `json:"resultQueueName,omitempty"`
+
+	// Provider selects the llm-d-async transform for signed GCS audio requests.
+	// Batch Gateway moves the signed URL from body.file to gcs_uri and sends this value as provider metadata.
+	// It must be listed in the providers of a gcs_uri_multipart or gcs_file_multipart request transform.
+	// Each gcs_file_multipart provider is reserved for that transform. When gcs_uri_multipart transforms share a provider, the first handles it.
+	// A nonempty value reserves the "provider" metadata key: processor.config.tenantMetadataKey must not be "provider".
+	// Requests carry it only once the pinned batch-gateway release supports per-model providers.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^$|^[^[:space:]\p{Z}\x{85}](.*[^[:space:]\p{Z}\x{85}])?$`
+	Provider string `json:"provider,omitempty"`
 }
 
 // AIMDConfig holds parameters for Additive Increase / Multiplicative Decrease
@@ -586,7 +598,7 @@ type ProcessorConfigSpec struct {
 	// TenantMetadataKey, when set, makes the processor store the job's tenant
 	// ID under this key in async request metadata, so quota gates
 	// (redis-quota, sql-quota) can tell tenants apart. Use "userid" to match
-	// their default attribute. Empty omits it.
+	// their default attribute. Empty omits it. A nonempty model gateway provider reserves the "provider" key.
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:XValidation:rule="self.lowerAscii() != 'traceparent' && self.lowerAscii() != 'tracestate'",message="tenantMetadataKey must not be traceparent or tracestate"
 	TenantMetadataKey string `json:"tenantMetadataKey,omitempty"`

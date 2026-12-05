@@ -49,6 +49,22 @@ type AsyncProcessorSpec struct {
 	// +kubebuilder:validation:MaxLength=32
 	ResultPollTimeout string `json:"resultPollTimeout,omitempty"`
 
+	// GCSSignedURLHosts lists the hosts the batch-gateway processor accepts in
+	// signed body.file HTTPS URLs. Each entry is a lowercase hostname, with no
+	// scheme, port or path.
+	// If omitted or empty, the effective host list is storage.googleapis.com.
+	// The allowedHosts of every gcs_file_multipart request transform must match
+	// the effective host list.
+	// The operator passes this list to the batch-gateway chart. It has no effect
+	// until the pinned batch-gateway release supports signed URLs.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=32
+	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	GCSSignedURLHosts []string `json:"gcsSignedURLHosts,omitempty"`
+
 	// Redis configures the Redis message queue backend.
 	Redis *AsyncRedisSpec `json:"redis,omitempty"`
 

@@ -170,6 +170,51 @@ With
 Cloud project that will own the bucket, keep `verifyBucketOnStart: true`, and
 grant `storage.buckets.create`.
 
+#### Signed GCS audio media
+
+> **Not yet supported by the bundled components.** The operator accepts and passes on
+> `provider` and `gcsSignedURLHosts`, but the pinned batch-gateway chart and processor
+> do not read them yet, and the pinned llm-d-async image has no `gcs_file_multipart`
+> transform. Until a release of this operator pins batch-gateway and llm-d-async
+> versions that support signed URLs, this setup does not work.
+
+For `/v1/audio/transcriptions` and `/v1/audio/translations`, add the endpoints to `spec.extraEndpoints`
+and put a signed GCS V4 HTTPS URL in the batch input line's `body.file`. The processor checks the URL's
+required V4 fields, signature format, expiry, and host against `gcsSignedURLHosts`, then moves it to
+`gcs_uri` before dispatch. llm-d-async's `gcs_file_multipart` transform downloads the object and sends
+the audio bytes to the model server.
+
+```yaml
+spec:
+  extraEndpoints:
+  - /v1/audio/transcriptions
+  - /v1/audio/translations
+  processor:
+    modelGateways:
+      whisper:
+        inferencePoolName: whisper-pool
+        provider: whisper-file
+    asyncConfig:
+      gcsSignedURLHosts:
+      - storage.googleapis.com
+      transformConfig:
+        requestTransforms:
+        - name: gcs-media
+          type: gcs_file_multipart
+          parameters:
+            providers: '["whisper-file"]'
+            allowedHosts: '["storage.googleapis.com"]'
+            maxFileBytes: '104857600'
+```
+
+Set `provider` to an entry in the transform's nonempty `providers` list. Reserve each `gcs_file_multipart` provider for that transform.
+When multiple `gcs_uri_multipart` transforms list the same provider, the first handles the request. Write `allowedHosts` as a JSON array in a YAML string,
+as shown above. It must match `gcsSignedURLHosts`, which defaults to `storage.googleapis.com` when omitted or empty.
+Set `maxFileBytes` to a positive byte limit for audio objects. Invalid transform parameters produce a `ValidationFailed` condition.
+The signed URL must remain valid beyond the batch deadline (`created_at + completion_window`).
+Use `body.file`; do not send `body.gcs_uri` or a non-empty `body.file_base64`.
+`response_format` must be `json` or `verbose_json` or absent.
+
 To cap each shared PostgreSQL pool used by the API server, processor, and GC,
 set `spec.dbClient.postgresql.pool.maxConnections`. A positive value overrides
 `pool_max_conns` in the PostgreSQL URL; each pool uses at least two connections.

@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/url"
 	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
@@ -28,7 +29,17 @@ const (
 	// turns JSON batch lines for the media endpoints into multipart bodies,
 	// reading s3:// references from object storage.
 	asyncTransformS3Multipart = "s3_multipart"
-	s3SecretAccessKeyKey      = "s3-secret-access-key"
+	// asyncTransformGCSFileMultipart is the llm-d-async request transform that
+	// downloads the signed GCS URL and sends the bytes as multipart.
+	asyncTransformGCSFileMultipart = "gcs_file_multipart"
+	// asyncTransformGCSURIMultipart is the llm-d-async request transform that
+	// sends the signed URL from gcs_uri as a multipart url field.
+	asyncTransformGCSURIMultipart = "gcs_uri_multipart"
+	// providerMetadataKey is the async request metadata key that the gcs_*
+	// transforms read to decide which requests they handle.
+	providerMetadataKey     = "provider"
+	defaultGCSSignedURLHost = "storage.googleapis.com"
+	s3SecretAccessKeyKey    = "s3-secret-access-key"
 	// The AWS SDK default credential chain reads these, so the transform
 	// picks up the static keys without any configuration of its own.
 	awsAccessKeyIDEnv     = "AWS_ACCESS_KEY_ID"
@@ -556,4 +567,107 @@ func validateS3MultipartTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
 		}
 	}
 	return nil
+}
+
+type gcsURIMultipartParams struct {
+	Providers []string `json:"providers"`
+}
+
+type gcsFileMultipartParams struct {
+	gcsURIMultipartParams
+	AllowedHosts []string `json:"allowedHosts"`
+	MaxFileBytes int64    `json:"maxFileBytes"`
+}
+
+// validateGCSTransforms checks the parameters Helm passes to llm-d-async and
+// ensures model gateway providers route to a GCS request transform.
+func validateGCSTransforms(gw *batchv1alpha1.LLMBatchGateway) error {
+	ac := gw.Spec.Processor.AsyncConfig
+	if ac == nil {
+		return nil
+	}
+	var transforms []batchv1alpha1.AsyncRequestTransform
+	if ac.TransformConfig != nil {
+		transforms = ac.TransformConfig.RequestTransforms
+	}
+	signedHosts := ac.GCSSignedURLHosts
+	if len(signedHosts) == 0 {
+		signedHosts = []string{defaultGCSSignedURLHost}
+	}
+	want := normalizedHostSet(signedHosts)
+	type providerOwner struct {
+		index int
+		field string
+		file  bool
+	}
+	owners := map[string]providerOwner{}
+	for i, rt := range transforms {
+		isFile := rt.Type == asyncTransformGCSFileMultipart
+		if rt.Type != asyncTransformGCSURIMultipart && !isFile {
+			continue
+		}
+		field := fmt.Sprintf("processor.asyncConfig.transformConfig.requestTransforms[%d] (%s)", i, rt.Name)
+		raw, err := json.Marshal(toJSONAwareMap(rt.Parameters))
+		if err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+		var p gcsFileMultipartParams
+		var target any = &p.gcsURIMultipartParams
+		if isFile {
+			target = &p
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(target); err != nil {
+			return fmt.Errorf("%s: invalid parameters (use JSON arrays in strings, e.g. providers: '[\"whisper\"]'): %w", field, err)
+		}
+		if len(p.Providers) == 0 {
+			return fmt.Errorf("%s: providers must contain at least one entry and all entries must be non-empty", field)
+		}
+		for _, provider := range p.Providers {
+			if provider == "" || strings.TrimSpace(provider) != provider {
+				return fmt.Errorf("%s: providers entries must be non-empty without leading or trailing whitespace, got %q", field, provider)
+			}
+		}
+		if isFile {
+			if p.MaxFileBytes <= 0 {
+				return fmt.Errorf("%s: maxFileBytes must be a positive integer", field)
+			}
+			if len(p.AllowedHosts) == 0 {
+				return fmt.Errorf("%s: allowedHosts must contain at least one hostname", field)
+			}
+			if !maps.Equal(normalizedHostSet(p.AllowedHosts), want) {
+				return fmt.Errorf("%s: allowedHosts %v must list the same hosts as the effective processor.asyncConfig.gcsSignedURLHosts %v", field, p.AllowedHosts, signedHosts)
+			}
+		}
+		for _, provider := range p.Providers {
+			if first, ok := owners[provider]; ok {
+				// The worker deduplicates each list and keeps first-match routing
+				// between URI transforms. File transforms need their own providers.
+				if first.index != i && (isFile || first.file) {
+					return fmt.Errorf("%s: provider %q is also listed by %s. Use a distinct provider for gcs_file_multipart", field, provider, first.field)
+				}
+				continue
+			}
+			owners[provider] = providerOwner{index: i, field: field, file: isFile}
+		}
+	}
+	for _, model := range slices.Sorted(maps.Keys(gw.Spec.Processor.ModelGateways)) {
+		provider := gw.Spec.Processor.ModelGateways[model].Provider
+		if provider == "" {
+			continue
+		}
+		if _, ok := owners[provider]; !ok {
+			return fmt.Errorf("processor.modelGateways[%s].provider %q is not listed by any %s or %s request transform; add it to a transform's providers or remove it", model, provider, asyncTransformGCSURIMultipart, asyncTransformGCSFileMultipart)
+		}
+	}
+	return nil
+}
+
+func normalizedHostSet(hosts []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(hosts))
+	for _, h := range hosts {
+		set[strings.ToLower(strings.TrimSpace(h))] = struct{}{}
+	}
+	return set
 }
