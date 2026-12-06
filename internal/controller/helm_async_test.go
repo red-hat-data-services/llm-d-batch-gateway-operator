@@ -339,7 +339,7 @@ func TestSpecToAsyncHelmValues_TransformConfig(t *testing.T) {
 	gw := minimalAsyncGateway()
 	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
 		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
-			{Name: "gcs-whisper", Type: "gcs_uri_multipart", Parameters: map[string]string{"providers": "whisper"}},
+			{Name: "gcs-whisper", Type: "gcs_uri_multipart", Parameters: map[string]string{"providers": `["whisper"]`}},
 		},
 	}
 	vals := specToAsyncHelmValues(gw, testSecretName(gw), testImages())
@@ -821,6 +821,214 @@ func TestValidateS3MultipartTransforms_OtherTypesIgnoreRegion(t *testing.T) {
 	}
 	if err := validateS3MultipartTransforms(gw); err != nil {
 		t.Fatalf("non-S3 transform with empty region error = %v, want nil", err)
+	}
+}
+
+// gcs_file_multipart allowedHosts must match gcsSignedURLHosts, so the
+// processor never accepts a signed URL that the transform will refuse.
+func TestValidateGCSFileMultipartTransforms(t *testing.T) {
+	tests := []struct {
+		name         string
+		signedHosts  []string
+		allowedHosts string // the transform's allowedHosts parameter
+		noParam      bool   // leave allowedHosts out
+		wantErr      string // substring; empty means accepted
+	}{
+		{name: "same hosts", signedHosts: []string{"storage.googleapis.com"}, allowedHosts: `["storage.googleapis.com"]`},
+		{name: "same hosts in another order", signedHosts: []string{"a.example.com", "storage.googleapis.com"}, allowedHosts: `["storage.googleapis.com","a.example.com"]`},
+		{name: "case and spaces ignored", signedHosts: []string{"storage.googleapis.com"}, allowedHosts: `[" Storage.GoogleAPIs.com "]`},
+		{name: "extra JSON quoting", signedHosts: []string{"storage.googleapis.com"}, allowedHosts: `"[\"storage.googleapis.com\"]"`, wantErr: "allowedHosts"},
+		{name: "omitted signed hosts use the gateway default", allowedHosts: `["storage.googleapis.com"]`},
+		{name: "empty signed hosts use the gateway default", signedHosts: []string{}, allowedHosts: `["cdn.example.com"]`, wantErr: "must list the same hosts"},
+		{name: "mismatch with default host", allowedHosts: `["cdn.example.com"]`, wantErr: "must list the same hosts"},
+		{name: "extra transform host", signedHosts: []string{"storage.googleapis.com"}, allowedHosts: `["storage.googleapis.com","cdn.example.com"]`, wantErr: "must list the same hosts"},
+		{name: "missing transform host", signedHosts: []string{"storage.googleapis.com", "cdn.example.com"}, allowedHosts: `["storage.googleapis.com"]`, wantErr: "must list the same hosts"},
+		{name: "allowedHosts not a list", signedHosts: []string{"storage.googleapis.com"}, allowedHosts: "storage.googleapis.com", wantErr: "allowedHosts"},
+		{name: "allowedHosts missing", noParam: true, wantErr: "allowedHosts"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := minimalAsyncGateway()
+			gw.Spec.Processor.AsyncConfig.GCSSignedURLHosts = tt.signedHosts
+			params := map[string]string{"providers": `["whisper-file"]`, "maxFileBytes": "104857600"}
+			if !tt.noParam {
+				params["allowedHosts"] = tt.allowedHosts
+			}
+			gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+				RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
+					{Name: "gcs", Type: asyncTransformGCSURIMultipart, Parameters: map[string]string{"providers": `["whisper-uri"]`}},
+					{Name: "media", Type: asyncTransformGCSFileMultipart, Parameters: params},
+				},
+			}
+			err := validateGCSTransforms(gw)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), "requestTransforms[1] (media)") {
+				t.Errorf("error = %v, want it to name the transform", err)
+			}
+		})
+	}
+}
+
+func TestValidateGCSFileMultipartTransformParameters(t *testing.T) {
+	tests := []struct {
+		name    string
+		field   string
+		value   string // Empty omits the parameter.
+		wantErr string
+	}{
+		{name: "missing providers", field: "providers", wantErr: "providers"},
+		{name: "empty provider entry", field: "providers", value: `[""]`, wantErr: "providers"},
+		{name: "providers not a list", field: "providers", value: "whisper-file", wantErr: "providers"},
+		{name: "missing maxFileBytes", field: "maxFileBytes", wantErr: "maxFileBytes"},
+		{name: "zero maxFileBytes", field: "maxFileBytes", value: "0", wantErr: "maxFileBytes"},
+		{name: "fractional maxFileBytes", field: "maxFileBytes", value: "0.5", wantErr: "maxFileBytes"},
+		{name: "unknown parameter", field: "maxBytes", value: "1024", wantErr: "unknown field"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := minimalAsyncGateway()
+			params := map[string]string{
+				"providers":    `["whisper-file"]`,
+				"allowedHosts": `["storage.googleapis.com"]`,
+				"maxFileBytes": "104857600",
+			}
+			if tt.value == "" {
+				delete(params, tt.field)
+			} else {
+				params[tt.field] = tt.value
+			}
+			gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+				RequestTransforms: []batchv1alpha1.AsyncRequestTransform{
+					{Name: "media", Type: asyncTransformGCSFileMultipart, Parameters: params},
+				},
+			}
+
+			err := validateGCSTransforms(gw)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// validateSpec surfaces the gcs_file_multipart host check as a validation error.
+func TestValidateSpec_RejectsGCSFileMultipartHostMismatch(t *testing.T) {
+	gw := newTestGateway("test-gcs-file-multipart")
+	gw.Spec.Processor.AsyncConfig.GCSSignedURLHosts = []string{"storage.googleapis.com"}
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{
+			Name: "media",
+			Type: asyncTransformGCSFileMultipart,
+			Parameters: map[string]string{
+				"providers":    `["whisper-file"]`,
+				"allowedHosts": `["cdn.example.com"]`,
+				"maxFileBytes": "104857600",
+			},
+		}},
+	}
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "must list the same hosts") {
+		t.Fatalf("validateSpec() error = %v, want host mismatch", err)
+	}
+	gw.Spec.Processor.AsyncConfig.TransformConfig.RequestTransforms[0].Parameters["allowedHosts"] = `["storage.googleapis.com"]`
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() with matching hosts error = %v, want nil", err)
+	}
+}
+
+// Model gateway providers must route to a GCS transform.
+func TestValidateTransformProviders(t *testing.T) {
+	uri := func(providers string) batchv1alpha1.AsyncRequestTransform {
+		return batchv1alpha1.AsyncRequestTransform{Name: "uri", Type: asyncTransformGCSURIMultipart, Parameters: map[string]string{"providers": providers}}
+	}
+	file := func(providers string) batchv1alpha1.AsyncRequestTransform {
+		return batchv1alpha1.AsyncRequestTransform{Name: "file", Type: asyncTransformGCSFileMultipart, Parameters: map[string]string{
+			"providers":    providers,
+			"allowedHosts": `["storage.googleapis.com"]`,
+			"maxFileBytes": "104857600",
+		}}
+	}
+	uriFallback := uri(`["whisper"]`)
+	uriFallback.Name = "uri-fallback"
+	uriUnknownParam := uri(`["whisper"]`)
+	uriUnknownParam.Parameters["allowedHosts"] = `["storage.googleapis.com"]`
+	tests := []struct {
+		name       string
+		provider   string // set on the sim-model gateway; empty means none
+		transforms []batchv1alpha1.AsyncRequestTransform
+		wantErr    string // substring; empty means accepted
+	}{
+		{name: "no provider and no transforms"},
+		{name: "provider in the file transform", provider: "whisper-file", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`["whisper"]`), file(`["whisper-file"]`)}},
+		{name: "provider in the URI transform", provider: "whisper", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`["whisper"]`)}},
+		{name: "duplicate entries in one URI transform", provider: "whisper", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`["whisper","whisper"]`)}},
+		{name: "duplicate entries in one file transform", provider: "whisper", transforms: []batchv1alpha1.AsyncRequestTransform{file(`["whisper","whisper"]`)}},
+		{name: "overlap between URI transforms keeps first match", provider: "whisper", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`["whisper"]`), uriFallback}},
+		{name: "other transform types are ignored", transforms: []batchv1alpha1.AsyncRequestTransform{{Name: "s3", Type: asyncTransformS3Multipart}}},
+		{name: "provider without transforms", provider: "whisper-file", wantErr: `provider "whisper-file" is not listed`},
+		{name: "provider not in any transform", provider: "whisper-file", transforms: []batchv1alpha1.AsyncRequestTransform{file(`["whisper"]`)}, wantErr: `provider "whisper-file" is not listed`},
+		{name: "provider only in an s3_multipart transform", provider: "whisper-file", transforms: []batchv1alpha1.AsyncRequestTransform{{Name: "s3", Type: asyncTransformS3Multipart, Parameters: map[string]string{"providers": `["whisper-file"]`}}}, wantErr: "is not listed"},
+		{name: "provider in two transforms", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`["whisper-file"]`), file(`["whisper-file"]`)}, wantErr: `requestTransforms[1] (file): provider "whisper-file" is also listed by processor.asyncConfig.transformConfig.requestTransforms[0] (uri)`},
+		{name: "provider in two transforms with file first", transforms: []batchv1alpha1.AsyncRequestTransform{file(`["whisper-file"]`), uri(`["whisper-file"]`)}, wantErr: `requestTransforms[1] (uri): provider "whisper-file" is also listed by processor.asyncConfig.transformConfig.requestTransforms[0] (file)`},
+		{name: "providers as a plain string", transforms: []batchv1alpha1.AsyncRequestTransform{uri("whisper")}, wantErr: "requestTransforms[0] (uri): invalid parameters"},
+		{name: "providers missing", transforms: []batchv1alpha1.AsyncRequestTransform{{Name: "uri", Type: asyncTransformGCSURIMultipart}}, wantErr: "providers must contain at least one entry"},
+		{name: "empty URI providers list", transforms: []batchv1alpha1.AsyncRequestTransform{uri("[]")}, wantErr: "providers"},
+		{name: "null URI providers", transforms: []batchv1alpha1.AsyncRequestTransform{uri("null")}, wantErr: "providers"},
+		{name: "empty URI provider entry", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`[""]`)}, wantErr: "providers"},
+		{name: "whitespace URI provider entry", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`[" "]`)}, wantErr: "providers"},
+		{name: "padded URI provider entry", transforms: []batchv1alpha1.AsyncRequestTransform{uri(`[" whisper"]`)}, wantErr: "providers"},
+		{name: "unknown URI parameter", transforms: []batchv1alpha1.AsyncRequestTransform{uriUnknownParam}, wantErr: `unknown field "allowedHosts"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gw := newTestGateway("test-transform-providers")
+			gateway := gw.Spec.Processor.ModelGateways["sim-model"]
+			gateway.Provider = tt.provider
+			gw.Spec.Processor.ModelGateways["sim-model"] = gateway
+			if tt.transforms != nil {
+				gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{RequestTransforms: tt.transforms}
+			}
+			err := validateGCSTransforms(gw)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// validateSpec repeats the CRD rule that keeps the tenant ID from overwriting
+// the provider metadata, for clusters running a CRD without that rule.
+func TestValidateSpec_RejectsTenantMetadataKeyProvider(t *testing.T) {
+	gw := newTestGateway("test-tenant-key-provider")
+	gw.Spec.Processor.Config = &batchv1alpha1.ProcessorConfigSpec{TenantMetadataKey: "Provider"}
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() with tenantMetadataKey Provider and no model provider error = %v, want nil", err)
+	}
+	gateway := gw.Spec.Processor.ModelGateways["sim-model"]
+	gateway.Provider = "whisper"
+	gw.Spec.Processor.ModelGateways["sim-model"] = gateway
+	gw.Spec.Processor.AsyncConfig.TransformConfig = &batchv1alpha1.AsyncTransformConfig{
+		RequestTransforms: []batchv1alpha1.AsyncRequestTransform{{Name: "uri", Type: asyncTransformGCSURIMultipart, Parameters: map[string]string{"providers": `["whisper"]`}}},
+	}
+	if err := validateSpec(gw); err == nil || !strings.Contains(err.Error(), "tenantMetadataKey must not be") {
+		t.Fatalf("validateSpec() error = %v, want tenantMetadataKey collision", err)
+	}
+	gw.Spec.Processor.Config.TenantMetadataKey = "userid"
+	if err := validateSpec(gw); err != nil {
+		t.Fatalf("validateSpec() with tenantMetadataKey userid error = %v, want nil", err)
 	}
 }
 

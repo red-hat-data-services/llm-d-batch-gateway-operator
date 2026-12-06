@@ -840,6 +840,15 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 	if len(gw.Spec.Processor.ModelGateways) == 0 {
 		return errors.New("processor.modelGateways is required")
 	}
+	// Mirrors the CRD rule: a model gateway provider is sent under the
+	// "provider" metadata key, and the tenant ID would overwrite it.
+	if cfg := gw.Spec.Processor.Config; cfg != nil && strings.EqualFold(cfg.TenantMetadataKey, providerMetadataKey) {
+		for _, model := range sortedModelNames(gw) {
+			if gw.Spec.Processor.ModelGateways[model].Provider != "" {
+				return fmt.Errorf("processor.config.tenantMetadataKey must not be %q because processor.modelGateways[%s] sets provider; choose another key, such as \"userid\"", cfg.TenantMetadataKey, model)
+			}
+		}
+	}
 	for model, gateway := range gw.Spec.Processor.ModelGateways {
 		if gateway.InferencePoolName == "" {
 			return fmt.Errorf("processor.modelGateways[%s].inferencePoolName is required", model)
@@ -849,6 +858,9 @@ func validateSpec(gw *batchv1alpha1.LLMBatchGateway) error {
 		}
 	}
 	if err := validateS3MultipartTransforms(gw); err != nil {
+		return err
+	}
+	if err := validateGCSTransforms(gw); err != nil {
 		return err
 	}
 	switch {

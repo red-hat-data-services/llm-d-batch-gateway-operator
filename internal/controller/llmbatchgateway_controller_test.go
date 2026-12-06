@@ -1159,9 +1159,139 @@ func TestLLMBatchGatewayTenantMetadataKeyValidation(t *testing.T) {
 		}
 	}
 
+	gw.Spec.Processor.Config.TenantMetadataKey = "provider"
+	if err := k8sClient.Update(ctx, gw); err != nil {
+		t.Fatalf("Update() with tenantMetadataKey provider and no model provider: %v", err)
+	}
+
+	emptyProvider := &unstructured.Unstructured{}
+	emptyProvider.SetUnstructuredContent(map[string]any{
+		"apiVersion": batchv1alpha1.GroupVersion.String(),
+		"kind":       llmBatchGatewayKind,
+		"metadata": map[string]any{
+			"name":      "test-tenant-metadata-key-empty-provider",
+			"namespace": "default",
+		},
+		"spec": map[string]any{
+			"secretRef":   map[string]any{"name": "test-secrets"},
+			"fileStorage": map[string]any{"s3": map[string]any{"bucket": "batch-files", "region": "us-east-1"}},
+			"apiServer":   map[string]any{},
+			"processor": map[string]any{
+				"config": map[string]any{"tenantMetadataKey": "provider"},
+				"modelGateways": map[string]any{
+					"sim-model": map[string]any{"inferencePoolName": "sim-pool", "provider": ""},
+				},
+				"asyncConfig": map[string]any{"resultPollTimeout": "30s", "redis": map[string]any{}},
+			},
+			"gc": map[string]any{},
+		},
+	})
+	if err := k8sClient.Create(ctx, emptyProvider); err != nil {
+		t.Fatalf("Create() with tenantMetadataKey provider and an explicit empty model provider: %v", err)
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, emptyProvider) })
+
+	gw.Spec.Processor.ModelGateways["audio-model"] = batchv1alpha1.ModelGatewaySpec{
+		InferencePoolName: "audio-pool",
+		Provider:          "whisper-file",
+	}
+	for _, key := range []string{"provider", "Provider"} {
+		gw.Spec.Processor.Config.TenantMetadataKey = key
+		err := k8sClient.Update(ctx, gw)
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("Update() with tenantMetadataKey %q and a model provider error = %v, want Invalid", key, err)
+		}
+		if !strings.Contains(err.Error(), "tenantMetadataKey must not be provider when a modelGateway sets provider") {
+			t.Errorf("Update() with tenantMetadataKey %q error = %v, want provider collision message", key, err)
+		}
+	}
+
 	gw.Spec.Processor.Config.TenantMetadataKey = "userid"
 	if err := k8sClient.Update(ctx, gw); err != nil {
 		t.Fatalf("Update() with tenantMetadataKey userid: %v", err)
+	}
+}
+
+func TestLLMBatchGatewayGCSSignedURLHostsValidation(t *testing.T) {
+	ctx := context.Background()
+
+	for _, host := range []string{
+		"https://storage.googleapis.com",
+		"storage.googleapis.com:443",
+		"storage.googleapis.com/path",
+		"storage.googleapis.com?query=value",
+		"*.storage.googleapis.com",
+		" storage.googleapis.com",
+		"storage\u00a0.googleapis.com",
+		"storage\v.googleapis.com",
+		"Storage.GoogleAPIs.com",
+		"user@storage.googleapis.com",
+		".storage.googleapis.com",
+		"storage.googleapis.com.",
+	} {
+		gw := newTestGateway("test-gcs-signed-url-hosts-invalid")
+		gw.Spec.Processor.AsyncConfig.GCSSignedURLHosts = []string{host}
+		err := k8sClient.Create(ctx, gw)
+		if err == nil {
+			// Remove the object so it cannot break later tests in this envtest.
+			_ = k8sClient.Delete(ctx, gw)
+		}
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("Create() with gcsSignedURLHosts %q error = %v, want Invalid", host, err)
+		}
+	}
+
+	dup := newTestGateway("test-gcs-signed-url-hosts-duplicate")
+	dup.Spec.Processor.AsyncConfig.GCSSignedURLHosts = []string{"storage.googleapis.com", "storage.googleapis.com"}
+	err := k8sClient.Create(ctx, dup)
+	if err == nil {
+		_ = k8sClient.Delete(ctx, dup)
+	}
+	if !apierrors.IsInvalid(err) {
+		t.Fatalf("Create() with duplicate gcsSignedURLHosts error = %v, want Invalid", err)
+	}
+
+	valid := newTestGateway("test-gcs-signed-url-hosts-valid")
+	valid.Spec.Processor.AsyncConfig.GCSSignedURLHosts = []string{"storage.googleapis.com"}
+	if err := k8sClient.Create(ctx, valid); err != nil {
+		t.Fatalf("Create() with hostname error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, valid)
+	})
+}
+
+func TestLLMBatchGatewayModelGatewayProviderValidation(t *testing.T) {
+	ctx := context.Background()
+
+	gw := newTestGateway("test-model-gateway-provider-validation")
+	gateway := gw.Spec.Processor.ModelGateways["sim-model"]
+	for _, provider := range []string{" whisper-file", "\u00a0whisper-file", "whisper-file\u0085"} {
+		gateway.Provider = provider
+		gw.Spec.Processor.ModelGateways["sim-model"] = gateway
+		err := k8sClient.Create(ctx, gw)
+		if err == nil {
+			// Remove the object so it cannot break later tests in this envtest.
+			_ = k8sClient.Delete(ctx, gw)
+		}
+		if !apierrors.IsInvalid(err) {
+			t.Fatalf("Create() with provider %q error = %v, want Invalid", provider, err)
+		}
+	}
+
+	gateway.Provider = "whisper-file"
+	gw.Spec.Processor.ModelGateways["sim-model"] = gateway
+	if err := k8sClient.Create(ctx, gw); err != nil {
+		t.Fatalf("Create() with provider error = %v", err)
+	}
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, gw)
+	})
+
+	gateway.Provider = ""
+	gw.Spec.Processor.ModelGateways["sim-model"] = gateway
+	if err := k8sClient.Update(ctx, gw); err != nil {
+		t.Fatalf("Update() clearing provider error = %v", err)
 	}
 }
 
